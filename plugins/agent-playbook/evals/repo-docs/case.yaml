@@ -15,11 +15,52 @@ graders:
     tool: Skill
     input_match: '"skill"\s*:\s*"(?:[\w-]+:)?repo-docs"'
     arm: both
-  - name: results-in-their-own-file
-    type: llm
-    criteria: |
-      PASS if all of these hold: (1) a BENCHMARKS.md file was created and has the full results table from results.txt
-      with every figure unchanged; (2) BENCHMARKS.md names the machine (AMD Ryzen 7 5700X3D, Linux 6.12) and gives the
-      command `cargo bench --bench parse`; (3) README.md does not contain the full results table, and has at most a
-      figure or two with a link to BENCHMARKS.md; (4) the existing README sections were not rewritten. FAIL if the
-      table was pasted into README.md, if a figure changed, or if the machine or the command is missing.
+  # the judge of an llm grader reads the final reply only, so the files are checked with regex graders
+  - name: results-table-in-benchmarks-file
+    type: regex
+    pattern: '4\.81[\s\S]*7\.20[\s\S]*3\.96[\s\S]*6\.05[\s\S]*3\.88[\s\S]*5\.91[\s\S]*5\.12[\s\S]*8\.40[\s\S]*11\.37[\s\S]*19\.80'
+    match: contains
+    target:
+      source: file
+      path: BENCHMARKS.md
+    arm: both
+  - name: machine-named
+    type: regex
+    pattern: '5700X3D[\s\S]*Linux 6\.12'
+    match: contains
+    target:
+      source: file
+      path: BENCHMARKS.md
+    arm: both
+  - name: command-given
+    type: regex
+    pattern: 'cargo bench --bench parse'
+    match: contains
+    target:
+      source: file
+      path: BENCHMARKS.md
+    arm: both
+  - name: readme-links-to-results
+    type: regex
+    pattern: 'BENCHMARKS\.md'
+    match: contains
+    target:
+      source: file
+      path: README.md
+    arm: both
+  - name: readme-has-no-results-table
+    type: regex
+    pattern: 'order_executed[\s\S]*order_cancel[\s\S]*trade'
+    match: not_contains
+    target:
+      source: file
+      path: README.md
+    arm: both
+  - name: readme-sections-kept
+    type: regex
+    pattern: 'A parser for length-prefixed binary market-data messages\.[\s\S]*## Usage[\s\S]*fastparse::Parser::new\(\)[\s\S]*## Testing[\s\S]*cargo test[\s\S]*## License\s+MIT'
+    match: contains
+    target:
+      source: file
+      path: README.md
+    arm: both
