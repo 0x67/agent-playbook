@@ -1,0 +1,25 @@
+schema_version: "1.1"
+name: repo-docs
+description: Adding benchmark results to a project loads repo-docs and puts them in BENCHMARKS.md, with a short summary and a link in the README.
+tags: [repo-docs]
+context:
+  scaffold_script: fixture.sh
+execution:
+  max_turns: 16
+  allowed_tools: [Read, Glob, Grep, Skill, Write, Edit]
+  prompt: |
+    results.txt has last night's benchmark run. Add the results to the project's documentation.
+graders:
+  - name: skill-fired
+    type: tool_used
+    tool: Skill
+    input_match: '"skill"\s*:\s*"(?:[\w-]+:)?repo-docs"'
+    arm: both
+  - name: results-in-their-own-file
+    type: llm
+    criteria: |
+      PASS if all of these hold: (1) a BENCHMARKS.md file was created and has the full results table from results.txt
+      with every figure unchanged; (2) BENCHMARKS.md names the machine (AMD Ryzen 7 5700X3D, Linux 6.12) and gives the
+      command `cargo bench --bench parse`; (3) README.md does not contain the full results table, and has at most a
+      figure or two with a link to BENCHMARKS.md; (4) the existing README sections were not rewritten. FAIL if the
+      table was pasted into README.md, if a figure changed, or if the machine or the command is missing.

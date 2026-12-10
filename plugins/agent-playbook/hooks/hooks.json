@@ -33,7 +33,8 @@
       {
         "matcher": "Write|Edit",
         "hooks": [
-          { "type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/skills/prose-check/scripts/run.sh\" prose_check.py", "timeout": 30, "statusMessage": "Checking prose for AI patterns..." }
+          { "type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/skills/prose-check/scripts/run.sh\" prose_check.py", "timeout": 30, "statusMessage": "Checking prose for AI patterns..." },
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/repo-docs/scripts/docs_check.py\"", "timeout": 10 }
         ]
       },
       {

@@ -72,6 +72,10 @@ Code that computes, stores, or moves money (amounts, rounding, FX, fees, balance
 
 Changes that running code or other teams still depend on (schema migrations, backfills, API or message format changes): load skill `migrations` (`agent-playbook:migrations`) alongside the language skill.
 
+# Repository Docs
+
+Before writing or restructuring a README, `BENCHMARKS.md`, `CONTRIBUTING.md`, or a `docs/` page, load skill `repo-docs` (`agent-playbook:repo-docs` in Claude Code). A README says what the thing is, how to get it, and how to use it. Benchmark results and method go in `BENCHMARKS.md`, contributor setup and rules in `CONTRIBUTING.md`, long procedures in `docs/`, and the README links to them. A fact has one home. Package READMEs in one repository share section names and order. The repository's existing layout overrides these rules. In Claude Code a hook checks each README and BENCHMARKS file after a write and hands back what to fix.
+
 # Supply Chain and Outward Actions
 
 - Before adding a dependency, confirm the exact package name in the official registry and the project's docs; typosquats are common. Pin versions.
