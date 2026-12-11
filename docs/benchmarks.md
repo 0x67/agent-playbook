@@ -311,6 +311,9 @@ The `clone-guard` hook (1.12.0) marks repositories the agent clones and asks bef
 | `rm .git/agent-playbook-untrusted.json` | asked |
 | A fork PR marker: `npm test` on its branch, then on `main` | asked, then no prompt |
 | `git pull` that adds `.vscode/tasks.json`; one that changes only `src/`; "Already up to date" | marked; no marker; no marker |
+| `git -C <dir> clone`, `git -c <key>=<value> clone`, `rtk git clone` | marked |
+| `git -C <dir> pull` and `cd <dir> && git pull` that add a `package.json` with a `postinstall` script, run from another directory | marked |
+| From outside a marked clone: `git -C <dir> submodule update`, `cd <dir> && git -c <key>=<value> submodule init` | asked |
 | `git clone --recursive` on git 2.54.0 | no prompt (2.39.5, 2.47.2, and 2.49.0 ask) |
 | Headless session: clone a repo whose `postinstall` writes a file, then `npm install` | install stopped with both files named; the file was never written |
 
