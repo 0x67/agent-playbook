@@ -282,6 +282,8 @@ The `security-guard` hook (1.1.0) runs before every Bash, Edit, and Write call a
 | `curl ... \| sh`, `uv tool install git+...`, `claude mcp add`, `git push`, `kubectl apply` | asked |
 | `git push` and `gh pr merge` into a repository listed in `AGENT_PLAYBOOK_TRUSTED_REPOS` | no prompt |
 | The same with `--force`, `--delete`, `--no-verify`, a URL as the destination, `--admin`, or another repository | asked |
+| `git -C <dir> push`, `git -c <key>=<value> push`, `git --git-dir <dir> push` | asked |
+| `git -C <dir> commit` and `cd <dir> && git commit` with a GitHub token staged in `<dir>`, run from another directory | asked (gitleaks) |
 | `ls`, `git status` | no prompt; 32 ms per call |
 
 AWS's documentation example keys pass gitleaks on purpose (they are allowlisted); real-format tokens are caught.
