@@ -38,6 +38,10 @@ CLAUDE_SETTINGS_KEYS = ("hooks", "statusLine", "apiKeyHelper", "enableAllProject
 INSTALL_SCRIPTS = ("preinstall", "install", "postinstall", "preprepare", "prepare", "postprepare")
 INSTRUCTION_FILES = ("CLAUDE.md", "AGENTS.md", "GEMINI.md", ".cursorrules", ".cursor/rules", ".github/copilot-instructions.md")
 DIR_FLAGS = {"-C", "--prefix", "--cwd", "--dir"}
+ARG = r"""(?:"[^"]*"|'[^']*'|\S+)"""
+# `git` and the options it takes before a subcommand, as in `git -C <dir> pull`; mirrors security-guard.py
+GIT = rf"\bgit(?:\s+(?:(?:-[Cc]|--git-dir|--work-tree|--namespace|--config-env)\s+{ARG}|--[\w-]+(?:={ARG})?|-[pP]))*\s+"
+GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
 READ_ONLY_PM = r"(view|info|show|outdated|ls|list|why|config|whoami|search|audit|help|-v|--version)"
 RUNS_CODE = re.compile(rf"""^(?:
     (code|cursor|windsurf|zed|idea|subl|devcontainer)\b
@@ -53,7 +57,7 @@ RUNS_CODE = re.compile(rf"""^(?:
   | mise\s+(trust|install|run)\b
   | docker\s+(build|buildx\s+build|compose\s+(up|build|run))\b
   | docker-compose\s+(up|build|run)\b
-  | git\s+submodule\s+(update|init)\b
+  | {GIT}submodule\s+(update|init)\b
   | (bash|sh|zsh|source|\.|python3?|node|deno|ruby|perl|php)\s+[^-\s]
   | \./\S
 )""", re.X)
@@ -85,9 +89,33 @@ def command_words(seg):
         w = shlex.split(seg)
     except ValueError:
         w = seg.split()
-    while w and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w[0]) or w[0] in ("sudo", "time", "env", "exec", "command")):
+    while w and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w[0]) or w[0] in ("sudo", "time", "env", "exec", "command", "rtk")):
         w = w[1:]
     return w
+
+
+def commands(cmd, cwd):
+    """(directory, words) for each simple command, following `cd`."""
+    out, here = [], cwd
+    for seg in segments(cmd):
+        w = command_words(seg)
+        if w[:1] == ["cd"] and len(w) > 1:
+            here = os.path.normpath(os.path.join(here, os.path.expanduser(w[1])))
+        elif w:
+            out.append((here, w))
+    return out
+
+
+def git_call(w, here):
+    """(directory, subcommand, arguments) of a `git` command, following its `-C` options; None for anything else."""
+    if w[:1] != ["git"]:
+        return None
+    i = 1
+    while i < len(w) and w[i].startswith("-"):
+        if w[i] == "-C" and i + 1 < len(w):
+            here = os.path.normpath(os.path.join(here, os.path.expanduser(w[i + 1])))
+        i += 2 if w[i] in GIT_VALUE_OPTIONS else 1
+    return (here, w[i], w[i + 1:]) if i < len(w) else None
 
 
 def redact(source):
@@ -250,14 +278,12 @@ def describe(found, limit=5):
 
 def clones(cmd, cwd):
     """(destination, source) for each `git clone` or `gh repo clone` in the command."""
-    out, here = [], cwd
-    for seg in segments(cmd):
-        w = command_words(seg)
-        if w[:1] == ["cd"] and len(w) > 1:
-            here = os.path.normpath(os.path.join(here, os.path.expanduser(w[1])))
-            continue
-        if w[:2] == ["git", "clone"]:
-            args, gh = w[2:], False
+    out = []
+    for here, w in commands(cmd, cwd):
+        call = git_call(w, here)
+        if call and call[1] == "clone":
+            here, _, args = call
+            gh = False
         elif w[:3] == ["gh", "repo", "clone"]:
             args, gh = w[3:], True
         else:
@@ -302,13 +328,18 @@ def post(cmd, cwd, output):
             write_marker(root, "pr", f"{info.get('url', 'a fork PR')} by {(info.get('headRepositoryOwner') or {}).get('login', '?')}", found, branch)
             notes.append(f"Branch `{branch}` comes from a fork PR ({info.get('url')}) and is untrusted. {describe(found)}")
 
-    if root and re.search(r"\bgit\s+(pull|merge|rebase)\b", cmd) and "Already up to date" not in output:
-        before, after = git(root, "rev-parse", "ORIG_HEAD"), git(root, "rev-parse", "HEAD")
-        if before and after and before != after:
-            found = changed_only(findings(root), (git(root, "diff", "--name-only", before, after) or "").splitlines())
+    if re.search(GIT + r"(pull|merge|rebase)\b", cmd) and "Already up to date" not in output:
+        calls = [git_call(w, here) for here, w in commands(cmd, cwd)]
+        # a line this cannot split into commands still updated the session's directory
+        dirs = [c[0] for c in calls if c and c[1] in ("pull", "merge", "rebase")] or [cwd]
+        for updated in dict.fromkeys(filter(None, (git(d, "rev-parse", "--show-toplevel") for d in dirs))):
+            before, after = git(updated, "rev-parse", "ORIG_HEAD"), git(updated, "rev-parse", "HEAD")
+            if not (before and after) or before == after:
+                continue
+            found = changed_only(findings(updated), (git(updated, "diff", "--name-only", before, after) or "").splitlines())
             if found:
-                write_marker(root, "pull", f"commits {before[:8]}..{after[:8]}", found)
-                notes.append(f"The update {before[:8]}..{after[:8]} in `{root}` added files that run code, so the repo is now untrusted. {describe(found)}")
+                write_marker(updated, "pull", f"commits {before[:8]}..{after[:8]}", found)
+                notes.append(f"The update {before[:8]}..{after[:8]} in `{updated}` added files that run code, so the repo is now untrusted. {describe(found)}")
 
     if notes:
         rule = ("Do not open it in an editor, install, build, test, or run its scripts without the user's go-ahead, "
@@ -327,7 +358,7 @@ def git_patched(version):
 
 
 def git_version_reason(cmd):
-    if not re.search(r"\bgit\s+(clone\b[^;&|\n]*--(recursive|recurse-submodules)\b|submodule\s+update\b)", cmd):
+    if not re.search(GIT + r"(clone\b[^;&|\n]*--(recursive|recurse-submodules)\b|submodule\s+update\b)", cmd):
         return None
     out = run(None, ["git", "--version"]) or ""
     m = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
@@ -339,12 +370,8 @@ def git_version_reason(cmd):
 
 def targets(cmd, cwd):
     """(directory, segment) for each simple command, following `cd` and directory flags."""
-    out, here = [], cwd
-    for seg in segments(cmd):
-        w = command_words(seg)
-        if w[:1] == ["cd"] and len(w) > 1:
-            here = os.path.normpath(os.path.join(here, os.path.expanduser(w[1])))
-            continue
+    out = []
+    for here, w in commands(cmd, cwd):
         dirs = [here] + [os.path.normpath(os.path.join(here, w[i + 1])) for i, a in enumerate(w[:-1]) if a in DIR_FLAGS]
         out += [(d, " ".join(w)) for d in dirs]
     return out
