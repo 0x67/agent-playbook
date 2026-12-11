@@ -25,8 +25,16 @@ import tempfile
 
 SCAN_TIMEOUT_S = 90
 
+ARG = r"""(?:"[^"]*"|'[^']*'|\S+)"""
+# `git` and the options it takes before a subcommand, as in `git -C <dir> push` or `git -c k=v commit`
+GIT = rf"\bgit(?:\s+(?:(?:-[Cc]|--git-dir|--work-tree|--namespace|--config-env)\s+{ARG}|--[\w-]+(?:={ARG})?|-[pP]))*\s+"
+# a `cd <dir>` that the rest of the line runs after
+CD = re.compile(rf"(?:^|&&|;|\n)\s*cd\s+({ARG})\s*(?=&&|;|\n)")
+# `git commit -a` also commits unstaged changes to tracked files
+COMMIT_ALL = re.compile(r"\s-[A-Za-z]*a[A-Za-z]*\b|--all\b")
+
 DEPLOY = [
-    (r"\bgit\s+push\b", "git push"),
+    (GIT + r"push\b", "git push"),
     (r"\b(npm|pnpm|bun)\s+publish\b|\byarn\s+(npm\s+)?publish\b", "package publish"),
     (r"\bcargo\s+publish\b", "crate publish"),
     (r"\b(twine\s+upload|uv\s+publish|poetry\s+publish|gem\s+push)\b", "package publish"),
@@ -167,19 +175,35 @@ def new_skill_file_reason(tool, ti):
 
 # ---------------------------------------------------------------- secrets, deploy, workflows
 
+def git_calls(cmd, cwd, sub):
+    """(directory, subcommand, arguments) for each `git <sub>` in the line, following `cd` and its `-C` options."""
+    out = []
+    for m in re.finditer(rf"({GIT})({sub})\b([^;&|]*)", cmd):
+        here = cwd
+        for d in CD.findall(cmd[:m.start()]) + re.findall(rf"\s-C\s+({ARG})", m.group(1)):
+            here = os.path.normpath(os.path.join(here, os.path.expanduser(d.strip("\"'"))))
+        # a directory this cannot resolve, such as `cd "$DIR"`, falls back to the session's
+        out.append((here if os.path.isdir(here) else cwd, m.group(2), m.group(3)))
+    return out
+
+
 def gitleaks_reason(cmd, cwd):
-    if not re.search(r"\bgit\s+commit\b", cmd) or not shutil.which("gitleaks"):
+    commits = git_calls(cmd, cwd, "commit")
+    if not commits or not shutil.which("gitleaks"):
         return None
-    # `git commit -a` also commits unstaged changes to tracked files, so scan those too
-    with_unstaged = bool(re.search(r"\bgit\s+commit\b[^;&|]*\s-[A-Za-z]*a[A-Za-z]*\b|\bgit\s+commit\b[^;&|]*--all\b", cmd))
+    with_unstaged = {}
+    for here, _, rest in commits:
+        with_unstaged[here] = with_unstaged.get(here, False) or bool(COMMIT_ALL.search(rest))
+
     leaks = []
     with tempfile.TemporaryDirectory() as tmp:
-        for staged in ([True, False] if with_unstaged else [True]):
-            report = os.path.join(tmp, f"leaks-{staged}.json")
+        scans = [(here, staged) for here, both in with_unstaged.items() for staged in ([True, False] if both else [True])]
+        for n, (here, staged) in enumerate(scans):
+            report = os.path.join(tmp, f"leaks-{n}.json")
             args = ["gitleaks", "git", "--pre-commit", *(["--staged"] if staged else []), "--redact", "--no-banner",
                     "--exit-code", "0", "--report-format", "json", "--report-path", report]
             try:
-                subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+                subprocess.run(args, cwd=here, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
                 leaks += json.load(open(report)) or []
             except (subprocess.TimeoutExpired, OSError, ValueError):
                 continue
@@ -194,25 +218,24 @@ LOCAL_ONLY = re.compile(r"^\.agents/(friction\.md|design-sweep-[^/]*\.md)$")
 
 def local_only_reason(cmd, cwd):
     """The friction log and design-sweep reports stay out of git (AGENTS.md, Bugs and Design Friction)."""
-    # only a `git add` that stages everything, or names .agents, can pick up the log
-    adding = re.search(r"\bgit\s+add\b[^;&|]*\s(-A|--all|-u|--update|\.|:/|\*|\.agents\S*)(?=\s|$)", cmd)
-    committing = re.search(r"\bgit\s+commit\b", cmd)
-    if not (adding or committing):
-        return None
-
-    def listed(*args):
+    def listed(here, *args):
         try:
-            r = subprocess.run(["git", *args, "--", ":(top).agents"], cwd=cwd, capture_output=True, text=True,
+            r = subprocess.run(["git", *args, "--", ":(top).agents"], cwd=here, capture_output=True, text=True,
                                timeout=10, stdin=subprocess.DEVNULL)
         except (OSError, subprocess.TimeoutExpired):
             return []
         return [p for p in r.stdout.splitlines() if LOCAL_ONLY.match(p)] if r.returncode == 0 else []
 
-    found = listed("diff", "--cached", "--name-only")
-    if adding:
-        found += listed("ls-files", "--others", "--exclude-standard") + listed("diff", "--name-only")
-    elif re.search(r"\bgit\s+commit\b[^;&|]*(\s-[A-Za-z]*a[A-Za-z]*\b|--all\b)", cmd):
-        found += listed("diff", "--name-only")
+    found = []
+    for here, sub, rest in git_calls(cmd, cwd, "add|commit"):
+        # only a `git add` that stages everything, or names .agents, can pick up the log
+        if sub == "add" and not re.search(r"\s(-A|--all|-u|--update|\.|:/|\*|\.agents\S*)(?=\s|$)", rest):
+            continue
+        found += listed(here, "diff", "--cached", "--name-only")
+        if sub == "add":
+            found += listed(here, "ls-files", "--others", "--exclude-standard") + listed(here, "diff", "--name-only")
+        elif COMMIT_ALL.search(rest):
+            found += listed(here, "diff", "--name-only")
     if not found:
         return None
     paths = ", ".join(f"`{p}`" for p in dict.fromkeys(found))
@@ -332,7 +355,7 @@ def only_trusted_pushes(cmd, cwd):
     commands = simple_commands(cmd, cwd) if trusted else None
     if not commands:
         return False
-    outward = [(here, w) for here, w in commands if any(re.search(pat, " ".join(w)) for pat, _ in DEPLOY)]
+    outward = [(here, w) for here, w in commands if any(re.search(pat, shlex.join(w)) for pat, _ in DEPLOY)]
     return bool(outward) and all(plain_push_or_merge(w, here, trusted) for here, w in outward)
 
 
