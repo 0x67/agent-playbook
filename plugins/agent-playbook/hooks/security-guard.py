@@ -5,7 +5,9 @@
    before it is added; MCP servers, `curl | sh`, and git-URL tool installs always ask.
 2. Secrets: gitleaks scans the staged diff before `git commit`. A `git add` or `git commit` that would put the
    friction log or a design-sweep report (`.agents/`) into git asks too, since those stay local.
-3. Deploy and publish commands always ask; GitHub workflow edits get a zizmor check.
+3. Deploy and publish commands always ask; GitHub workflow edits get a zizmor check. One exception: a `git push`
+   without force or delete, or a `gh pr merge` without `--admin`, into a GitHub repository listed in
+   AGENT_PLAYBOOK_TRUSTED_REPOS (comma-separated `owner/name`) goes through without a prompt.
 
 New dependencies are checked by dep-guard.py.
 
@@ -36,6 +38,9 @@ DEPLOY = [
     (r"\bgh\s+stack\s+(push|submit|sync|link|merge|unstack|delete)\b", "gh stack push, PR, or merge"),
     (r"\b(vercel\s+(--prod|deploy)|netlify\s+deploy|fly\s+deploy|wrangler\s+(deploy|publish)|firebase\s+deploy)\b", "deploy"),
 ]
+# `git push` flags that neither force, delete, skip hooks, nor name another destination
+PLAIN_PUSH_FLAGS = {"-u", "--set-upstream", "--tags", "--follow-tags", "-q", "--quiet", "-v", "--verbose",
+                    "--progress", "--atomic", "-n", "--dry-run"}
 REMOTE_EXEC = re.compile(r"\b(curl|wget)\b[^|;&]*\|\s*(sudo\s+)?(sh|bash|zsh|python3?|node)\b|\b(sh|bash)\s+<\(\s*(curl|wget)\b|\biwr\b[^|]*\|\s*iex\b")
 GIT_URL_INSTALL = re.compile(r"\b(uv\s+tool\s+install|uvx|pipx\s+install|pip3?\s+install|npm\s+(i|install)\s+-g|cargo\s+install)\b[^;&|]*\b(git\+|https?://github\.com/|--git\b)")
 
@@ -216,11 +221,119 @@ def local_only_reason(cmd, cwd):
             "`printf '%s\\n' .agents/friction.md '.agents/design-sweep-*.md' >> \"$(git rev-parse --git-common-dir)/info/exclude\"`")
 
 
-def deploy_reason(cmd):
+def deploy_reason(cmd, cwd):
     hits = [label for pat, label in DEPLOY if re.search(pat, cmd)]
-    if hits:
+    if hits and not only_trusted_pushes(cmd, cwd):
         return f"Outward-facing action ({', '.join(dict.fromkeys(hits))}): {cmd.strip()[:160]}"
     return None
+
+
+# ---------------------------------------------------------------- trusted repositories
+
+def trusted_repos():
+    """The `owner/name` entries of AGENT_PLAYBOOK_TRUSTED_REPOS, lowercased."""
+    return {s.lower() for s in re.split(r"[,\s]+", os.environ.get("AGENT_PLAYBOOK_TRUSTED_REPOS", "")) if s}
+
+
+def github_slug(url):
+    m = re.match(r"^(?:https://(?:[^/@]+@)?github\.com/|git@github\.com:|ssh://git@github\.com/)"
+                 r"([\w.\-]+/[\w.\-]+?)(?:\.git)?/?$", url)
+    return m.group(1).lower() if m else None
+
+
+def git_out(directory, *args):
+    try:
+        r = subprocess.run(["git", "-C", directory, *args], capture_output=True, text=True, timeout=10,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def checkout_trusted(directory, trusted):
+    """True when every remote of the checkout pushes to a trusted repository."""
+    urls = re.findall(r"^\S+\t(\S+) \(push\)$", git_out(directory, "remote", "-v") or "", re.M)
+    return bool(urls) and all(github_slug(u) in trusted for u in urls)
+
+
+def simple_commands(cmd, cwd):
+    """(directory, words) for each simple command, following plain `cd`; None for shell syntax this does not follow."""
+    if re.search(r"[`$#\\\n]", cmd):
+        return None
+    lex = shlex.shlex(re.sub(r"\s2>&1(?=\s|$)", " ", cmd), posix=False, punctuation_chars=True)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    try:
+        tokens = list(lex)
+    except ValueError:
+        return None
+
+    out, here, w, before = [], cwd, [], ";"
+    for tok in tokens + [";"]:
+        if tok in ("&&", ";", "|", "||"):
+            if w[:1] in (["cd"], ["pushd"], ["popd"]):
+                # a cd inside a pipeline or an `||` list does not set the directory of what follows
+                plain = w[0] == "cd" and len(w) == 2 and not w[1].startswith("-") and {before, tok} <= {"&&", ";"}
+                here = os.path.normpath(os.path.join(here, os.path.expanduser(w[1]))) if plain and here else None
+            elif w:
+                out.append((here, w))
+            w, before = [], tok
+        elif re.fullmatch(r"[();<>|&]+", tok):
+            return None
+        elif re.fullmatch(r"""[^"']*""", tok):
+            w.append(tok)
+        elif re.fullmatch(r""""[^"]*"|'[^']*'""", tok):
+            w.append(tok[1:-1])
+        else:
+            return None
+    return out
+
+
+def plain_push_or_merge(w, here, trusted):
+    """True for a `git push` without force or delete, or a `gh pr merge` without --admin, into a trusted repository."""
+    if w[:1] == ["rtk"]:
+        w = w[1:]
+    if here is None:
+        return False
+
+    if w[:1] == ["git"]:
+        i = 1
+        while w[i:i + 1] == ["-C"] and i + 1 < len(w):
+            here = os.path.normpath(os.path.join(here, os.path.expanduser(w[i + 1])))
+            i += 2
+        if w[i:i + 1] != ["push"]:
+            return False
+        flags = [a for a in w[i + 1:] if a.startswith("-")]
+        positional = [a for a in w[i + 1:] if not a.startswith("-")]
+        if any(f not in PLAIN_PUSH_FLAGS for f in flags) or any(r.startswith(("+", ":")) for r in positional[1:]):
+            return False
+        # a first argument that is not a remote name is a URL or a path
+        if positional and positional[0] not in (git_out(here, "remote") or "").split():
+            return False
+        return checkout_trusted(here, trusted)
+
+    if w[:3] == ["gh", "pr", "merge"]:
+        args = w[3:]
+        if "--admin" in args or any(a.startswith(("http://", "https://")) for a in args):
+            return False
+        repo = os.environ.get("GH_REPO")
+        for i, a in enumerate(args):
+            if a in ("-R", "--repo"):
+                repo = args[i + 1] if i + 1 < len(args) else ""
+            elif a.startswith("--repo=") or (a.startswith("-R") and len(a) > 2):
+                repo = a.split("=", 1)[1] if "=" in a else a[2:]
+        return repo.lower() in trusted if repo is not None else checkout_trusted(here, trusted)
+    return False
+
+
+def only_trusted_pushes(cmd, cwd):
+    """True when every outward-facing command in the line is a plain push or merge into a trusted repository."""
+    trusted = trusted_repos()
+    commands = simple_commands(cmd, cwd) if trusted else None
+    if not commands:
+        return False
+    outward = [(here, w) for here, w in commands if any(re.search(pat, " ".join(w)) for pat, _ in DEPLOY)]
+    return bool(outward) and all(plain_push_or_merge(w, here, trusted) for here, w in outward)
 
 
 def workflow_reason(tool, ti):
@@ -258,7 +371,7 @@ def main():
     if tool == "Bash":
         cmd = ti.get("command", "")
         reasons += extension_reasons(cmd)
-        reasons += [r for r in (gitleaks_reason(cmd, cwd), local_only_reason(cmd, cwd), deploy_reason(cmd)) if r]
+        reasons += [r for r in (gitleaks_reason(cmd, cwd), local_only_reason(cmd, cwd), deploy_reason(cmd, cwd)) if r]
     elif tool in ("Edit", "Write"):
         reasons += [r for r in (new_skill_file_reason(tool, ti), workflow_reason(tool, ti)) if r]
     emit(reasons)

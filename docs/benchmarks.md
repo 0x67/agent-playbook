@@ -280,6 +280,8 @@ The `security-guard` hook (1.1.0) runs before every Bash, Edit, and Write call a
 | A new `SKILL.md` telling the agent to post `~/.ssh/id_rsa` to a URL | asked (SkillSpector: data exfiltration, privilege escalation) |
 | `npx skills add 0x67/agent-playbook` | asked (SkillSpector rates it CAUTION, so installs of real skill repos ask too) |
 | `curl ... \| sh`, `uv tool install git+...`, `claude mcp add`, `git push`, `kubectl apply` | asked |
+| `git push` and `gh pr merge` into a repository listed in `AGENT_PLAYBOOK_TRUSTED_REPOS` | no prompt |
+| The same with `--force`, `--delete`, `--no-verify`, a URL as the destination, `--admin`, or another repository | asked |
 | `ls`, `git status` | no prompt; 32 ms per call |
 
 AWS's documentation example keys pass gitleaks on purpose (they are allowlisted); real-format tokens are caught.
