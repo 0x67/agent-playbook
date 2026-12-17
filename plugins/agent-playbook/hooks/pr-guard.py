@@ -17,6 +17,12 @@ GitHub's `gh stack` extension (github/gh-stack):
    footer. A missing `--auto` asks, since the bare command opens a full-screen editor.
 6. `link`: a branch argument with no open PR asks, since link would open one with a generated title.
 
+`git cherry-pick`:
+7. A commit that is on another branch of the current branch's stack, such as a fix to the branch below, asks
+   to rebase instead. The copy leaves the branch above without the branch below, and GitHub then refuses to
+   merge the stack until it is rebased. Two branches are in one stack when their merge base isn't on the
+   default branch.
+
 Findings become a permission prompt (permissionDecision "ask"). A git or gh error, or an unparsable command,
 skips that check. Stacking rules: skills/conventional-commits/references/stacked-prs.md.
 """
@@ -46,6 +52,9 @@ FLAGS = {"--title": "title", "-t": "title", "--base": "base", "-B": "base", "--h
 SEPARATORS = set("();<>|&")
 ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 PR_REF = re.compile(r"^(\d+|https?://\S+/pull/\d+\S*)$")
+# git options that take a value before the subcommand; mirrors clone-guard.py
+GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
+CHERRY_PICK_VALUE_FLAGS = {"-m", "--mainline", "-X", "--strategy-option", "--strategy", "--cleanup"}
 # gh stack flags that take a value, per subcommand (cmd/*.go in github/gh-stack v0.3.0)
 STACK_VALUE_FLAGS = {
     "init": {"-b", "--base"},
@@ -115,6 +124,18 @@ def commands(cmd):
         else:
             current.append(word)
     return found
+
+
+def git_call(words, cwd):
+    """(directory, subcommand, arguments) of a `git` command, following its `-C` options; None for anything else."""
+    if words[:1] != ["git"]:
+        return None
+    i = 1
+    while i < len(words) and words[i].startswith("-"):
+        if words[i] == "-C" and i + 1 < len(words):
+            cwd = os.path.normpath(os.path.join(cwd, os.path.expanduser(words[i + 1])))
+        i += 2 if words[i] in GIT_VALUE_OPTIONS else 1
+    return (cwd, words[i], words[i + 1:]) if i < len(words) else None
 
 
 def parse_flags(args):
@@ -356,6 +377,52 @@ def stack_link_reasons(cwd, args):
     return reasons
 
 
+def branches_containing(cwd, commit, head):
+    """Local and remote-tracking branches that contain `commit`, by short name, without `head` and the trunks."""
+    names = set()
+    for refs, strip in (("refs/heads", 2), ("refs/remotes", 3)):
+        out = git(cwd, "for-each-ref", "--contains", commit, f"--format=%(refname:lstrip={strip})", refs) or ""
+        names.update(out.splitlines())
+    return sorted(name for name in names if name and name != head and name not in TRUNKS)
+
+
+def cherry_pick_reasons(cwd, args):
+    _, revs = split_args(args, CHERRY_PICK_VALUE_FLAGS)
+    head = git(cwd, "rev-parse", "--abbrev-ref", "HEAD")
+    if not revs or not head or head == "HEAD":
+        return []
+    remote = remote_of(cwd, head)
+    trunk = base_ref(cwd, remote, None)
+    if not trunk:
+        return []
+
+    reasons = []
+    for rev in revs:
+        # a range `A..B` gives B and ^A; the positive tips are the commits a pick copies from
+        tips = [line for line in (git(cwd, "rev-parse", "--revs-only", rev) or "").splitlines()
+                if line and not line.startswith("^")]
+        stacked = set()
+        for tip in tips:
+            # a commit on the default branch is a backport, and one already in HEAD copies nothing
+            if any(git(cwd, "merge-base", "--is-ancestor", tip, ref) is not None for ref in (trunk, "HEAD")):
+                continue
+            for name in branches_containing(cwd, tip, head):
+                ref = resolve(cwd, remote, name)
+                fork = ref and git(cwd, "merge-base", ref, "HEAD")
+                # a fork point off the default branch means the two branches share unmerged commits
+                if fork and git(cwd, "merge-base", "--is-ancestor", fork, trunk) is None:
+                    stacked.add(name)
+        if stacked:
+            branches = ", ".join(f"`{name}`" for name in sorted(stacked))
+            reasons.append(f"`{rev}` is on {branches}, in the same stack as `{head}`. A cherry-picked copy leaves "
+                           f"`{head}` without the branch it stacks on, and GitHub won't merge the stack until it is "
+                           "rebased. Rebase instead: from the top branch, `git rebase --update-refs <fixed branch>`, "
+                           "or `gh stack rebase --upstack` from the fixed branch, then push the moved branches with "
+                           "`--force-with-lease`. When force pushes aren't allowed, ask the user to push them or to "
+                           "use the Rebase stack button on the PR.")
+    return reasons
+
+
 def main():
     try:
         data = json.load(sys.stdin)
@@ -367,7 +434,14 @@ def main():
     cwd = data.get("cwd") or os.getcwd()
     reasons = []
     for words in commands((data.get("tool_input") or {}).get("command", "")):
-        if words[:3] == ["gh", "pr", "create"]:
+        call = git_call(words, cwd)
+        if words[:1] == ["cd"] and len(words) > 1:
+            # a directory this cannot resolve, such as `cd "$DIR"`, keeps the one before it
+            target = os.path.normpath(os.path.join(cwd, os.path.expanduser(words[1])))
+            cwd = target if os.path.isdir(target) else cwd
+        elif call and call[1] == "cherry-pick":
+            reasons += cherry_pick_reasons(call[0], call[2])
+        elif words[:3] == ["gh", "pr", "create"]:
             reasons += pr_create_reasons(cwd, words[3:])
         elif words[:2] == ["gh", "stack"] and len(words) > 2:
             sub, args = words[2], words[3:]
