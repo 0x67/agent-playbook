@@ -40,7 +40,8 @@
       {
         "matcher": "Bash",
         "hooks": [
-          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/clone-guard.py\"", "timeout": 20 }
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/clone-guard.py\"", "timeout": 20 },
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/cleanup-guard.py\"", "timeout": 10 }
         ]
       }
     ],
@@ -92,7 +93,8 @@
     "Stop": [
       {
         "hooks": [
-          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/lat-stop.py\"", "timeout": 60 }
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/lat-stop.py\"", "timeout": 60 },
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/cleanup-guard.py\"", "timeout": 60, "statusMessage": "Checking for merged branches and worktrees left behind..." }
         ]
       }
     ],

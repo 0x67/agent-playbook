@@ -103,6 +103,15 @@ Work in a git worktree or on a branch other than the user's workspace branch:
 - Committed: give hash, source branch, full commit message, `git cherry-pick <hash>`.
 - Include at each work-unit pause and at final completion.
 
+# Cleanup After a Merge
+
+Once a PR merges, clean up what was made for it: every branch of a stack, and the worktrees on them. Only what this session created or the user names; other sessions' worktrees and branches stay.
+
+- Remove its worktrees with `git worktree remove <path>`. Uncommitted changes in one go to the user first.
+- Switch any checkout off the merged branch, then delete the local branch. A squash merge leaves it unmerged in git's view, so `git branch -D`.
+- Delete the branch on the remote unless the host already did: `git push <remote> --delete <branch>`, a push that needs the user's go-ahead.
+- In Claude Code the `cleanup-guard` hook records the branches and worktrees a session creates, and at the end of a turn lists those whose PR merged.
+
 # Agents and Orchestration (Claude Code)
 
 Full ladder, composition, parallel fan-out rules, and tier table: skill `agent-playbook:orchestration-layers`. Load it before subagent fan-out or Workflow. Always on:
